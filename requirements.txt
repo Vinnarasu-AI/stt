@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+websockets
+numpy
+sherpa-onnx
+faster-whisper
+onnxruntime-gpu
+jiwer
+psutil
+pyarrow

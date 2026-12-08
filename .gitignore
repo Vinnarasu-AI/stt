@@ -1,0 +1,34 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Downloaded ASR weights & binary audio datasets (auto-fetched locally)
+models/
+*.onnx
+*.onnx.data
+*.onnx_data
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.parquet
+*.arrow
+eval_data/nptel/
+
+# Node dependencies & frontend build outputs
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+*.log
