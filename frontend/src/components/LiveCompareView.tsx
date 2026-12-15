@@ -20,7 +20,7 @@ interface LiveCompareViewProps {
   devices: MicDevice[];
   selectedDeviceId: string;
   onDeviceChange: (id: string) => void;
-  onRefreshDevices: () => Promise<void>;
+  onRefreshDevices: (unlockLabels?: boolean) => Promise<void>;
 }
 
 export function LiveCompareView({
@@ -30,8 +30,8 @@ export function LiveCompareView({
   onDeviceChange,
   onRefreshDevices,
 }: LiveCompareViewProps) {
-  const [modelA, setModelA] = useState("nemotron-3.5-320ms");
-  const [modelB, setModelB] = useState("parakeet-ctc-1.1b-gpu");
+  const [modelA, setModelA] = useState("whisper-large-v3-turbo");
+  const [modelB, setModelB] = useState("nemotron-3.5-320ms");
   const [referenceText, setReferenceText] = useState("");
   const [score, setScore] = useState<ScoreResult | null>(null);
   const [scoring, setScoring] = useState(false);
@@ -46,7 +46,7 @@ export function LiveCompareView({
     startCompare,
     stopCompare,
     clearCompare,
-  } = useCompareSpeech({ selectedDeviceId, modelA, modelB });
+  } = useCompareSpeech({ selectedDeviceId, devices, modelA, modelB });
 
   const fullA = [...textA.committed, ...(textA.live ? [textA.live] : [])].join(" ").trim();
   const fullB = [...textB.committed, ...(textB.live ? [textB.live] : [])].join(" ").trim();
@@ -112,7 +112,7 @@ export function LiveCompareView({
               <button
                 type="button"
                 disabled={isRunning}
-                onClick={() => void onRefreshDevices()}
+                onClick={() => void onRefreshDevices(true)}
                 className="rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
               >
                 Refresh

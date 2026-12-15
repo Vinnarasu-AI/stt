@@ -1,4 +1,5 @@
 export type StatusMode = "idle" | "init" | "listening" | "error";
+export type MicMode = "auto" | "bluetooth_raw" | "noisy_room";
 
 export interface ModelOption {
   key: string;

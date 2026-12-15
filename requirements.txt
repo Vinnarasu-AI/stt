@@ -4,6 +4,7 @@ websockets
 numpy
 sherpa-onnx
 faster-whisper
+silero-vad
 onnxruntime-gpu
 jiwer
 psutil

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useLiveSpeech } from "./audio/useMicrophoneStream";
 import { BenchmarkDashboardView } from "./components/BenchmarkDashboardView";
 import { LiveCompareView } from "./components/LiveCompareView";
-import type { ModelOption, ModelsResponse, StatusMode } from "./types";
+import type { MicMode, ModelOption, ModelsResponse, StatusMode } from "./types";
 
 const ORB_CLASSES: Record<StatusMode, string> = {
   idle: "bg-slate-400",
@@ -16,9 +16,9 @@ type ActiveTab = "live" | "compare" | "benchmark";
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("live");
   const [models, setModels] = useState<ModelOption[]>([]);
-  const [selectedModelKey, setSelectedModelKey] = useState("nemotron-3.5-320ms");
+  const [selectedModelKey, setSelectedModelKey] = useState("whisper-large-v3-turbo");
   const [selectedDeviceId, setSelectedDeviceId] = useState("");
-  const [preserveRawAudio, setPreserveRawAudio] = useState(false);
+  const [micMode, setMicMode] = useState<MicMode>("auto");
   const [copied, setCopied] = useState(false);
 
   const transcriptRef = useRef<HTMLDivElement | null>(null);
@@ -39,7 +39,7 @@ export function App() {
   } = useLiveSpeech({
     selectedDeviceId,
     selectedModelKey,
-    preserveRawAudio,
+    micMode,
   });
 
   useEffect(() => {
@@ -54,8 +54,14 @@ export function App() {
       .catch(() => {
         setModels([
           {
+            key: "whisper-large-v3-turbo",
+            label: "Whisper large-v3-turbo (Recommended Indian EN — LocalAgreement-2, RTX 4060 GPU)",
+            streaming_strategy: "chunk_local_agreement",
+            device: "GPU (CUDA FP16)",
+          },
+          {
             key: "nemotron-3.5-320ms",
-            label: "NVIDIA Nemotron 3.5 Streaming 0.6B (320ms Native Live, CPU)",
+            label: "NVIDIA Nemotron 3.5 Streaming 0.6B (Fast CPU Fallback — sherpa-onnx, 320ms)",
             streaming_strategy: "native_streaming",
             device: "CPU",
           },
@@ -199,7 +205,7 @@ export function App() {
                     </select>
                     <button
                       type="button"
-                      onClick={() => void refreshDevices()}
+                      onClick={() => void refreshDevices(true)}
                       className="rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm font-semibold text-slate-100 transition hover:bg-slate-700"
                     >
                       Refresh
@@ -260,16 +266,20 @@ export function App() {
                   </button>
                 </div>
 
-                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-                  <input
-                    type="checkbox"
-                    checked={preserveRawAudio}
+                <div className="flex items-center gap-2 text-xs text-slate-300">
+                  <span className="font-semibold text-slate-400">Mic Audio Mode:</span>
+                  <select
+                    aria-label="Mic Audio Mode"
                     disabled={isRunning}
-                    onChange={(e) => setPreserveRawAudio(e.target.checked)}
-                    className="h-4 w-4 accent-blue-500"
-                  />
-                  Bluetooth Clear Mic (disable aggressive browser suppression)
-                </label>
+                    value={micMode}
+                    onChange={(e) => setMicMode(e.target.value as MicMode)}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-blue-500 disabled:opacity-50"
+                  >
+                    <option value="auto">Auto (BT Pass-Through / Mic DSP)</option>
+                    <option value="bluetooth_raw">Raw / Bluetooth Earbuds (Zero Browser DSP)</option>
+                    <option value="noisy_room">Noisy Room (Browser NS + AEC)</option>
+                  </select>
+                </div>
               </div>
             </section>
 
@@ -285,7 +295,18 @@ export function App() {
                   </span>
                 ) : (
                   <span>
-                    {[...committedLines, ...(liveText ? [liveText] : [])].join(" ")}
+                    {committedLines.map((line, idx) => (
+                      <span key={idx} className="text-slate-50">
+                        {idx > 0 ? " " : ""}
+                        {line}
+                      </span>
+                    ))}
+                    {liveText && (
+                      <span className="text-sky-200/90">
+                        {committedLines.length > 0 ? " " : ""}
+                        {liveText}
+                      </span>
+                    )}
                   </span>
                 )}
               </div>

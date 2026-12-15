@@ -3,6 +3,7 @@ import type {
   CompareAbMessage,
   CompareMetrics,
   MicDevice,
+  MicMode,
   ServerEvent,
   StatusMode,
 } from "../types";
@@ -12,58 +13,109 @@ const WORKLET_SOURCE = `
     constructor() {
       super();
       this._targetRate = 16000;
-      this._inBuf = [];
+      this._inBuf = new Float32Array(8192);
+      this._inLen = 0;
       this._pos = 0;
-      this._outBuf = [];
+      this._outBuf = new Float32Array(4096);
+      this._outLen = 0;
+      this._hpPrevX = 0;
+      this._hpPrevY = 0;
+      this._hpAlpha = Math.exp((-2 * Math.PI * 80) / sampleRate);
+    }
+    _sampleAt(i) {
+      const len = this._inLen;
+      return this._inBuf[Math.max(0, Math.min(len - 1, i))];
+    }
+    _pushIn(val) {
+      if (this._inLen >= this._inBuf.length) {
+        const next = new Float32Array(this._inBuf.length * 2);
+        next.set(this._inBuf);
+        this._inBuf = next;
+      }
+      this._inBuf[this._inLen++] = val;
+    }
+    _pushOut(val) {
+      if (this._outLen >= this._outBuf.length) {
+        const next = new Float32Array(this._outBuf.length * 2);
+        next.set(this._outBuf);
+        this._outBuf = next;
+      }
+      this._outBuf[this._outLen++] = val;
     }
     process(inputs) {
       const input = inputs[0];
-      if (!input || !input[0]) return true;
-      const channel = input[0];
+      if (!input || input.length === 0 || !input[0]) return true;
+      const frames = input[0].length;
       const ratio = sampleRate / this._targetRate;
 
-      if (Math.abs(ratio - 1) < 0.001) {
-        for (let i = 0; i < channel.length; i++) {
-          this._outBuf.push(channel[i]);
-        }
-      } else {
-        for (let i = 0; i < channel.length; i++) {
-          this._inBuf.push(channel[i]);
-        }
-        const halfTap = ratio > 1.8 ? Math.floor(ratio * 0.5) : 0;
-        while (this._pos + 1 + halfTap < this._inBuf.length) {
-          const idx = Math.floor(this._pos);
-          let val = 0;
-          if (halfTap > 0) {
-            const start = Math.max(0, idx - halfTap);
-            const end = Math.min(this._inBuf.length - 1, idx + halfTap);
-            for (let k = start; k <= end; k++) {
-              val += this._inBuf[k];
-            }
-            val /= end - start + 1;
-          } else {
-            const frac = this._pos - idx;
-            const s0 = this._inBuf[idx];
-            const s1 = this._inBuf[idx + 1];
-            val = s0 + (s1 - s0) * frac;
+      // Pick dominant active mono channel to prevent stereo array phase cancellation (L + (-R))
+      const numChannels = input.length;
+      let ch = 0;
+      if (numChannels > 1) {
+        let bestSq = -1;
+        for (let c = 0; c < numChannels; c++) {
+          const buf = input[c];
+          if (!buf) continue;
+          let sq = 0;
+          for (let k = 0; k < frames; k++) {
+            const v = buf[k] || 0;
+            sq += v * v;
           }
-          this._outBuf.push(val);
+          if (sq > bestSq) {
+            bestSq = sq;
+            ch = c;
+          }
+        }
+      }
+      const chanData = input[ch] || input[0];
+
+      // Remove DC + <80 Hz hum using zero-GC typed ring buffers
+      for (let i = 0; i < frames; i++) {
+        const s = chanData[i] || 0;
+        const hp = this._hpAlpha * (this._hpPrevY + s - this._hpPrevX);
+        this._hpPrevX = s;
+        this._hpPrevY = hp;
+
+        if (Math.abs(ratio - 1) < 0.001) {
+          this._pushOut(hp);
+        } else {
+          this._pushIn(hp);
+        }
+      }
+
+      if (Math.abs(ratio - 1) >= 0.001) {
+        const useLowpass = ratio > 1.8;
+        const guard = useLowpass ? 2 : 1;
+        while (this._pos + guard < this._inLen) {
+          const idx = Math.floor(this._pos);
+          const frac = this._pos - idx;
+          let s0, s1;
+          if (useLowpass) {
+            s0 = 0.25 * this._sampleAt(idx - 1) + 0.5 * this._sampleAt(idx) + 0.25 * this._sampleAt(idx + 1);
+            s1 = 0.25 * this._sampleAt(idx) + 0.5 * this._sampleAt(idx + 1) + 0.25 * this._sampleAt(idx + 2);
+          } else {
+            s0 = this._sampleAt(idx);
+            s1 = this._sampleAt(idx + 1);
+          }
+          this._pushOut(s0 + (s1 - s0) * frac);
           this._pos += ratio;
         }
-        const consumed = Math.min(this._inBuf.length, Math.max(0, Math.floor(this._pos) - halfTap));
+        const consumed = Math.min(this._inLen, Math.max(0, Math.floor(this._pos) - guard));
         if (consumed > 0) {
-          this._inBuf.splice(0, consumed);
+          this._inBuf.copyWithin(0, consumed, this._inLen);
+          this._inLen -= consumed;
           this._pos -= consumed;
         }
       }
 
-      while (this._outBuf.length >= 1024) {
-        const frame = this._outBuf.splice(0, 1024);
+      while (this._outLen >= 1024) {
         const pcm = new Int16Array(1024);
         for (let i = 0; i < 1024; i++) {
-          const clamped = Math.max(-1, Math.min(1, frame[i]));
+          const clamped = Math.max(-1, Math.min(1, this._outBuf[i]));
           pcm[i] = clamped < 0 ? clamped * 32768 : clamped * 32767;
         }
+        this._outBuf.copyWithin(0, 1024, this._outLen);
+        this._outLen -= 1024;
         this.port.postMessage(pcm.buffer, [pcm.buffer]);
       }
       return true;
@@ -88,6 +140,10 @@ function downsampleFallback(samples: Float32Array, inputRate: number): ArrayBuff
   return pcm.buffer;
 }
 
+function isBluetoothLabel(label: string): boolean {
+  return /bluetooth|hands-free|hfp|headset|buds|airpods|tws|earbuds/i.test(label);
+}
+
 interface CaptureHandles {
   ws: WebSocket | null;
   audioCtx: AudioContext | null;
@@ -95,13 +151,26 @@ interface CaptureHandles {
   source: MediaStreamAudioSourceNode | null;
   worklet: AudioWorkletNode | null;
   fallback: ScriptProcessorNode | null;
+  keepaliveTimer: number | null;
 }
 
 function emptyHandles(): CaptureHandles {
-  return { ws: null, audioCtx: null, stream: null, source: null, worklet: null, fallback: null };
+  return {
+    ws: null,
+    audioCtx: null,
+    stream: null,
+    source: null,
+    worklet: null,
+    fallback: null,
+    keepaliveTimer: null,
+  };
 }
 
 async function teardownHandles(handles: CaptureHandles, sendFlush: boolean): Promise<void> {
+  if (handles.keepaliveTimer !== null) {
+    window.clearInterval(handles.keepaliveTimer);
+    handles.keepaliveTimer = null;
+  }
   if (handles.worklet) {
     try {
       handles.worklet.disconnect();
@@ -127,22 +196,49 @@ async function teardownHandles(handles: CaptureHandles, sendFlush: boolean): Pro
     handles.audioCtx = null;
   }
   if (handles.stream) {
-    handles.stream.getTracks().forEach((t) => t.stop());
+    handles.stream.getTracks().forEach((t) => {
+      t.onended = null;
+      t.stop();
+    });
     handles.stream = null;
   }
 
   const ws = handles.ws;
   handles.ws = null;
+  if (ws) {
+    ws.onclose = null;
+    ws.onerror = null;
+  }
   if (ws && ws.readyState === WebSocket.OPEN) {
     if (sendFlush) {
-      try {
-        ws.send(JSON.stringify({ type: "flush" }));
-      } catch {}
-      window.setTimeout(() => {
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          try {
+            ws.close();
+          } catch {}
+          resolve();
+        }, 1200);
+        const origOnMsg = ws.onmessage;
+        ws.onmessage = (evt: MessageEvent<string>) => {
+          if (origOnMsg) origOnMsg.call(ws, evt);
+          try {
+            const parsed = JSON.parse(evt.data) as { type?: string; mode?: string };
+            if (parsed.type === "status" && parsed.mode === "idle") {
+              window.clearTimeout(timer);
+              try {
+                ws.close();
+              } catch {}
+              resolve();
+            }
+          } catch {}
+        };
         try {
-          ws.close();
-        } catch {}
-      }, 250);
+          ws.send(JSON.stringify({ type: "flush" }));
+        } catch {
+          window.clearTimeout(timer);
+          resolve();
+        }
+      });
     } else {
       try {
         ws.close();
@@ -158,27 +254,51 @@ async function teardownHandles(handles: CaptureHandles, sendFlush: boolean): Pro
 async function attachMicToWebSocket(
   handles: CaptureHandles,
   selectedDeviceId: string,
-  preserveRawAudio: boolean,
+  _devices: MicDevice[],
+  micMode: MicMode,
   wsPath: string,
   warmupPayload: Record<string, string>,
   onMessage: (raw: string) => void,
   canSendAudio: () => boolean,
-  onCloseUnexpected: () => void,
+  onRecoverableDisconnect: (reason: string) => void,
   onCaptureInfo?: (info: string) => void
 ): Promise<void> {
-  const constraints: MediaStreamConstraints = {
-    audio: {
-      channelCount: 1,
-      // Zero speaker playback in STT app: disable WebRTC AEC so Bluetooth HFP mics are not muted
-      echoCancellation: false,
-      noiseSuppression: false,
-      autoGainControl: !preserveRawAudio,
-      ...(selectedDeviceId ? { deviceId: { exact: selectedDeviceId } } : {}),
-    },
+  // Disable Chrome WebRTC NS/AEC/AGC by default ("auto") so quiet & Bluetooth speech
+  // isn't noise-gated or mangled before reaching backend Silero VAD + 80Hz HPF.
+  const useBrowserDsp = micMode === "noisy_room";
+
+  const audioConstraints: MediaTrackConstraints = {
+    channelCount: { ideal: 1 },
+    echoCancellation: useBrowserDsp,
+    noiseSuppression: useBrowserDsp,
+    autoGainControl: useBrowserDsp,
+    ...(selectedDeviceId ? { deviceId: { exact: selectedDeviceId } } : {}),
   };
 
-  const mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+  let mediaStream: MediaStream;
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+  } catch (err) {
+    // Graceful fallback if previously selected Bluetooth device vanished before Start
+    if (selectedDeviceId) {
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: { ideal: 1 },
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: true,
+        },
+      });
+    } else {
+      throw err;
+    }
+  }
   handles.stream = mediaStream;
+
+  const track = mediaStream.getAudioTracks()[0];
+  if (track) {
+    track.onended = () => onRecoverableDisconnect("Audio device disconnected");
+  }
 
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${window.location.host}${wsPath}`);
@@ -191,24 +311,42 @@ async function attachMicToWebSocket(
   });
 
   ws.onmessage = (event: MessageEvent<string>) => onMessage(event.data);
-  ws.onclose = onCloseUnexpected;
+  ws.onclose = () => onRecoverableDisconnect("WebSocket closed");
   ws.send(JSON.stringify(warmupPayload));
+
+  handles.keepaliveTimer = window.setInterval(() => {
+    if (ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: "ping" }));
+      } catch {}
+    }
+  }, 15000);
 
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
-  // Use the device/Bluetooth native clock instead of forcing Chromium's pre-worklet resampler
   const audioCtx = new AudioCtx();
   handles.audioCtx = audioCtx;
+  audioCtx.onstatechange = () => {
+    if (audioCtx.state === "suspended" && canSendAudio()) {
+      void audioCtx.resume();
+    }
+  };
   if (audioCtx.state === "suspended") {
-    await audioCtx.resume();
+    await Promise.race([
+      audioCtx.resume(),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+    ]);
   }
 
-  const track = mediaStream.getAudioTracks()[0];
+  const actualLabel = track?.label || "Default Microphone";
+  const settings = track?.getSettings ? track.getSettings() : {};
+  const trackRate = settings.sampleRate ? `${settings.sampleRate}Hz` : "auto";
+  const actualBt = isBluetoothLabel(actualLabel);
   if (onCaptureInfo) {
-    const label = track?.label || "Default Microphone";
-    onCaptureInfo(`${label} @ ${audioCtx.sampleRate} Hz → 16 kHz`);
+    const dspTag = useBrowserDsp ? "Browser NS+AEC" : actualBt ? "BT Raw Capture" : "Clean Raw Capture";
+    onCaptureInfo(`${actualLabel} @ ctx=${audioCtx.sampleRate}Hz track=${trackRate} ch=${settings.channelCount ?? "?"} → 16kHz (${dspTag})`);
   }
 
   const sourceNode = audioCtx.createMediaStreamSource(mediaStream);
@@ -218,23 +356,8 @@ async function attachMicToWebSocket(
   silentGain.gain.value = 0;
   silentGain.connect(audioCtx.destination);
 
-  if (audioCtx.audioWorklet) {
-    const blobUrl = URL.createObjectURL(
-      new Blob([WORKLET_SOURCE], { type: "application/javascript" })
-    );
-    await audioCtx.audioWorklet.addModule(blobUrl);
-    URL.revokeObjectURL(blobUrl);
-
-    const workletNode = new AudioWorkletNode(audioCtx, "pcm-16k-processor");
-    workletNode.port.onmessage = (evt: MessageEvent<ArrayBuffer>) => {
-      if (ws.readyState === WebSocket.OPEN && canSendAudio()) {
-        ws.send(evt.data);
-      }
-    };
-    handles.worklet = workletNode;
-    sourceNode.connect(workletNode);
-    workletNode.connect(silentGain);
-  } else {
+  const attachFallbackProcessor = () => {
+    if (handles.fallback) return;
     const processor = audioCtx.createScriptProcessor(2048, 1, 1);
     processor.onaudioprocess = (e) => {
       if (ws.readyState === WebSocket.OPEN && canSendAudio()) {
@@ -244,30 +367,85 @@ async function attachMicToWebSocket(
     handles.fallback = processor;
     sourceNode.connect(processor);
     processor.connect(silentGain);
+  };
+
+  if (audioCtx.audioWorklet) {
+    let blobUrl: string | null = null;
+    try {
+      blobUrl = URL.createObjectURL(
+        new Blob([WORKLET_SOURCE], { type: "application/javascript" })
+      );
+      await audioCtx.audioWorklet.addModule(blobUrl);
+      const workletNode = new AudioWorkletNode(audioCtx, "pcm-16k-processor");
+      workletNode.onprocessorerror = () => {
+        try {
+          workletNode.disconnect();
+        } catch {}
+        if (handles.worklet === workletNode) {
+          handles.worklet = null;
+        }
+        attachFallbackProcessor();
+      };
+      workletNode.port.onmessage = (evt: MessageEvent<ArrayBuffer>) => {
+        if (ws.readyState === WebSocket.OPEN && canSendAudio() && ws.bufferedAmount < 131072) {
+          ws.send(evt.data);
+        }
+      };
+      handles.worklet = workletNode;
+      sourceNode.connect(workletNode);
+      workletNode.connect(silentGain);
+    } catch {
+      attachFallbackProcessor();
+    } finally {
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+    }
+  } else {
+    attachFallbackProcessor();
   }
 }
 
 export function useAudioInputDevices() {
   const [devices, setDevices] = useState<MicDevice[]>([]);
 
-  const refreshDevices = useCallback(async () => {
+  const refreshDevices = useCallback(async (unlockLabels = false) => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
-      const all = await navigator.mediaDevices.enumerateDevices();
-      const inputs = all
-        .filter((d) => d.kind === "audioinput")
-        .map((d) => ({
+      let all = await navigator.mediaDevices.enumerateDevices();
+      let inputs = all.filter((d) => d.kind === "audioinput");
+      const labelsHidden = inputs.length === 0 || inputs.every((d) => !d.label);
+
+      if (unlockLabels && labelsHidden && navigator.mediaDevices.getUserMedia) {
+        try {
+          const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+          probe.getTracks().forEach((t) => t.stop());
+          all = await navigator.mediaDevices.enumerateDevices();
+          inputs = all.filter((d) => d.kind === "audioinput");
+        } catch {}
+      }
+
+      const mapped = inputs
+        .filter((d, idx) => Boolean(d.deviceId) || idx === 0)
+        .map((d, idx) => ({
           deviceId: d.deviceId,
-          label: d.label || `Microphone (${d.deviceId.slice(0, 8)})`,
+          label:
+            d.label ||
+            (d.deviceId
+              ? `Microphone (${d.deviceId.slice(0, 8)}) — Click Refresh to show names`
+              : `Microphone ${idx + 1} — Click Refresh to allow mic & show Bluetooth`),
         }));
-      setDevices(inputs);
+      setDevices(mapped);
     } catch {
       setDevices([]);
     }
   }, []);
 
   useEffect(() => {
-    void refreshDevices();
+    void refreshDevices(false);
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return;
+    const onChange = () => void refreshDevices(false);
+    md.addEventListener("devicechange", onChange);
+    return () => md.removeEventListener("devicechange", onChange);
   }, [refreshDevices]);
 
   return { devices, refreshDevices };
@@ -276,7 +454,7 @@ export function useAudioInputDevices() {
 export interface UseLiveSpeechOptions {
   selectedDeviceId: string;
   selectedModelKey: string;
-  preserveRawAudio: boolean;
+  micMode: MicMode;
 }
 
 export function useLiveSpeech(options: UseLiveSpeechOptions) {
@@ -294,8 +472,12 @@ export function useLiveSpeech(options: UseLiveSpeechOptions) {
   const handlesRef = useRef<CaptureHandles>(emptyHandles());
   const runningRef = useRef(false);
   const readyRef = useRef(false);
+  const manualStopRef = useRef(false);
+  const reconnectAttemptsRef = useRef(0);
+  const startInternalRef = useRef<(() => Promise<void>) | null>(null);
 
   const stopListening = useCallback(async (sendFlush = true) => {
+    manualStopRef.current = true;
     runningRef.current = false;
     readyRef.current = false;
     setIsRunning(false);
@@ -314,23 +496,52 @@ export function useLiveSpeech(options: UseLiveSpeechOptions) {
     );
   }, []);
 
-  const startListening = useCallback(async () => {
+  const handleUnexpectedDrop = useCallback(
+    (reason: string) => {
+      if (manualStopRef.current || !runningRef.current) return;
+      runningRef.current = false;
+      readyRef.current = false;
+      void teardownHandles(handlesRef.current, false);
+
+      if (reconnectAttemptsRef.current >= 8) {
+        setIsRunning(false);
+        setStatusMode("error");
+        setStatusMessage(`Connection lost (${reason}) — Click Start Listening to reconnect`);
+        return;
+      }
+
+      reconnectAttemptsRef.current += 1;
+      const attempt = reconnectAttemptsRef.current;
+      const delayMs = Math.min(8000, 600 * attempt) + Math.floor(Math.random() * 250);
+      setStatusMode("init");
+      setStatusMessage(`${reason} — Auto-recovering (${attempt}/8)...`);
+      window.setTimeout(() => {
+        if (!manualStopRef.current && startInternalRef.current) {
+          void refreshDevices(false).then(() => startInternalRef.current?.());
+        }
+      }, delayMs);
+    },
+    [refreshDevices]
+  );
+
+  const startInternal = useCallback(async () => {
     if (runningRef.current) return;
     runningRef.current = true;
     readyRef.current = false;
     setIsRunning(true);
     setStatusMode("init");
-    setStatusMessage("Starting microphone & loading local ASR model...");
+    setStatusMessage("Connecting microphone & loading Whisper/Nemotron model...");
 
     try {
       await attachMicToWebSocket(
         handlesRef.current,
         options.selectedDeviceId,
-        options.preserveRawAudio,
+        devices,
+        options.micMode,
         "/ws",
         { type: "warmup", model: options.selectedModelKey },
         (raw) => {
-          const msg = JSON.parse(raw) as ServerEvent;
+          const msg = JSON.parse(raw) as ServerEvent & { type?: string; recoverable?: boolean };
           if (msg.type === "level") {
             setMicLevel(Math.min(100, Math.round((msg.level || 0) * 100)));
           } else if (msg.type === "live") {
@@ -341,29 +552,49 @@ export function useLiveSpeech(options: UseLiveSpeechOptions) {
               setCommittedLines((prev) => [...prev, msg.text]);
             }
           } else if (msg.type === "status") {
-            if (msg.mode === "listening") readyRef.current = true;
+            if (msg.mode === "listening") {
+              readyRef.current = true;
+              reconnectAttemptsRef.current = 0;
+            }
             setStatusMode(msg.mode || "listening");
             setStatusMessage(msg.message || "");
           } else if (msg.type === "error") {
-            readyRef.current = false;
             setStatusMode("error");
             setStatusMessage(`Error: ${msg.message || "Transcription error"}`);
+            if (!msg.recoverable) {
+              readyRef.current = false;
+            }
           }
         },
         () => runningRef.current && readyRef.current,
-        () => {
-          if (runningRef.current) void stopListening(false);
-        },
+        handleUnexpectedDrop,
         setCaptureInfo
       );
-      await refreshDevices();
+      await refreshDevices(false);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Could not start microphone.";
+      const rawMsg = err instanceof Error ? err.message : "Could not start microphone.";
+      const message = rawMsg.startsWith("Error:") || rawMsg.startsWith("Could not") ? rawMsg : `Error: ${rawMsg}`;
       setStatusMode("error");
       setStatusMessage(message);
       await stopListening(false);
     }
-  }, [options.preserveRawAudio, options.selectedDeviceId, options.selectedModelKey, refreshDevices, stopListening]);
+  }, [
+    devices,
+    handleUnexpectedDrop,
+    options.micMode,
+    options.selectedDeviceId,
+    options.selectedModelKey,
+    refreshDevices,
+    stopListening,
+  ]);
+
+  startInternalRef.current = startInternal;
+
+  const startListening = useCallback(async () => {
+    manualStopRef.current = false;
+    reconnectAttemptsRef.current = 0;
+    await startInternal();
+  }, [startInternal]);
 
   const clearTranscript = useCallback(() => {
     setCommittedLines([]);
@@ -372,6 +603,7 @@ export function useLiveSpeech(options: UseLiveSpeechOptions) {
 
   useEffect(() => {
     return () => {
+      manualStopRef.current = true;
       if (runningRef.current) void stopListening(false);
     };
   }, [stopListening]);
@@ -394,6 +626,7 @@ export function useLiveSpeech(options: UseLiveSpeechOptions) {
 
 export interface UseCompareSpeechOptions {
   selectedDeviceId: string;
+  devices: MicDevice[];
   modelA: string;
   modelB: string;
 }
@@ -446,7 +679,8 @@ export function useCompareSpeech(options: UseCompareSpeechOptions) {
       await attachMicToWebSocket(
         handlesRef.current,
         options.selectedDeviceId,
-        false,
+        options.devices,
+        "auto",
         "/ws/compare",
         { type: "warmup", model_a: options.modelA, model_b: options.modelB },
         (raw) => {
@@ -483,11 +717,13 @@ export function useCompareSpeech(options: UseCompareSpeechOptions) {
         }
       );
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : "Could not start comparison.";
+      const message = rawMsg.startsWith("Error:") || rawMsg.startsWith("Could not") ? rawMsg : `Error: ${rawMsg}`;
       setStatusMode("error");
-      setStatusMessage(err instanceof Error ? err.message : "Could not start comparison.");
+      setStatusMessage(message);
       await stopCompare(false);
     }
-  }, [options.modelA, options.modelB, options.selectedDeviceId, stopCompare]);
+  }, [options.devices, options.modelA, options.modelB, options.selectedDeviceId, stopCompare]);
 
   const clearCompare = useCallback(() => {
     setTextA({
